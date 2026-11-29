@@ -155,6 +155,20 @@ ol{list-style:none;margin:0;padding:0}
 .badge{font-size:11px;line-height:18px;padding:0 6px;border-radius:4px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
 .badge.heat{border-color:var(--heat);color:var(--heat)}
 .badge.cut{border-color:var(--cut);color:var(--cut)}
+.badge.mine{border-color:var(--tape);color:var(--tape)}
+.badge.miss{border-color:var(--heat);color:var(--heat)}
+.seg .label.dim{color:var(--dim);font-weight:400}
+.secedit{border:1px solid var(--tape);border-radius:var(--r);background:var(--surface);padding:10px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px}
+.se-head{display:flex;justify-content:space-between;align-items:center}
+.se-head .tc{font-size:12px;color:var(--muted)}
+.se-row{display:grid;grid-template-columns:auto auto 1fr;gap:8px;align-items:center}
+.se-row .lab{font-size:12px;color:var(--tape);width:28px}
+.se-row .tc{font-size:13px;min-width:56px}
+.se-row .ctrl{display:flex;gap:4px}
+.se-row .ctrl button{flex:1;min-height:34px;border-radius:6px;border:1px solid var(--line);background:var(--raised);font-size:12px;padding:0 2px;min-width:0}
+.secedit input{min-height:40px;border-radius:8px;border:1px solid var(--line);background:var(--bg);padding:0 10px;width:100%}
+.se-acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.se-gap{flex:1}
 .meters{display:grid;grid-template-columns:auto 1fr;gap:2px 6px;align-items:center;font-size:11px;color:var(--dim)}
 .meter{height:4px;border-radius:2px;background:var(--line);overflow:hidden}
 .meter i{display:block;height:100%;width:calc(var(--v)*100%)}
@@ -212,6 +226,7 @@ ol{list-style:none;margin:0;padding:0}
 .picknote{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--tape);margin:-2px 0 8px}
 .picknote button{border:0;background:none;color:var(--muted);text-decoration:underline;padding:4px}
 .line mark{background:var(--tape);color:var(--tape-ink);border-radius:2px;padding:0 1px}
+.dimtext{color:var(--dim)}
 
 .empty{color:var(--muted);font-size:14px;padding:18px 4px;line-height:1.7}
 .empty ol{list-style:decimal;padding-left:1.4em;display:flex;flex-direction:column;gap:4px;margin-top:6px}
@@ -285,7 +300,7 @@ ol{list-style:none;margin:0;padding:0}
 
   <section class="tl" aria-label="タイムライン">
     <div class="tl-head">
-      <div class="legend"><span><i class="lg-heat"></i>熱量</span><span><i class="lg-cut"></i>話題の変化</span><span><i class="lg-tape"></i>切り抜き</span></div>
+      <div class="legend"><span><i class="lg-cut"></i>文字起こし済み</span><span><i class="lg-heat"></i>聞き取れなかった声</span><span><i class="lg-tape"></i>自分で追加・切り抜き</span></div>
       <div class="zoom" id="zoom"></div>
     </div>
     <div class="tl-wrap">
@@ -341,7 +356,20 @@ ol{list-style:none;margin:0;padding:0}
       <p class="linenote" id="lineModeNote" hidden>文字起こし済みの部分は1文ずつ、まだの部分は話の途切れで区切ります。</p>
       <div class="skimrow">
         <button id="b-skim" class="btn ghost" type="button">冒頭だけ流し見</button>
-        <span>各区間の頭8秒を順に再生します</span>
+        <button id="b-addsec" class="btn ghost" type="button">＋ 区間を追加</button>
+      </div>
+    </div>
+    <div class="secedit" id="secEdit" hidden>
+      <div class="se-head"><b id="seTitle">区間を追加</b><span class="tc" id="seLen">0.0秒</span></div>
+      <div class="se-row"><span class="lab">開始</span><span class="tc" id="seS">0:00.0</span><div class="ctrl"><button type="button" data-se="s-01">−0.1</button><button type="button" data-se="s-now">今の位置</button><button type="button" data-se="s+01">+0.1</button></div></div>
+      <div class="se-row"><span class="lab">終了</span><span class="tc" id="seE">0:00.0</span><div class="ctrl"><button type="button" data-se="e-01">−0.1</button><button type="button" data-se="e-now">今の位置</button><button type="button" data-se="e+01">+0.1</button></div></div>
+      <input id="seText" type="text" placeholder="話している内容（任意・字幕に出ます）" aria-label="区間の文字">
+      <div class="se-acts">
+        <button type="button" class="btn small ghost" data-se="play">▶ 確認</button>
+        <button type="button" class="btn small ghost" id="seDel" data-se="del">削除</button>
+        <span class="se-gap"></span>
+        <button type="button" class="btn small ghost" data-se="cancel">やめる</button>
+        <button type="button" class="btn small primary" id="seSave" data-se="save">区間を追加</button>
       </div>
     </div>
     <ol id="segList" class="segs"></ol>
@@ -349,8 +377,9 @@ ol{list-style:none;margin:0;padding:0}
       使い方
       <ol>
         <li>「動画を開く」で長めの動画を選ぶ</li>
-        <li>音声をすぐに分析して、静かになった所などで仮に区切ります</li>
-        <li>「文字起こし」を開始すると、話の内容が変わった所で区切り直し、各区間に見出しが付きます</li>
+        <li>話の途切れで仮に区切ります</li>
+        <li>「文字起こし」を開始すると、1文ずつ（または話題ごと）の区間になり、字幕が出ます</li>
+        <li>聞き取れなかった部分は「＋ 区間を追加」で自分で区間にできます</li>
         <li>気になった区間を「＋」で切り抜きに追加し、切り抜きタブで微調整して書き出し</li>
       </ol>
     </div>

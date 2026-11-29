@@ -26,7 +26,7 @@ const S = {
   view: { start: 0, span: 0 }, pendingIn: null, curSeg: -1, curLine: -1, skim: null, stopAt: null,
   thumbs: new Map(), aToken: 0, tToken: 0, nextId: 1, analyzing: false, exporting: false,
   tr: { model: '', lines: [], doneUntil: 0 }, query: '',
-  lineClosed: new Set(), segOpen: new Set(), segMode: 'topic',
+  lineClosed: new Set(), segOpen: new Set(), segMode: 'topic', manual: [],
 };
 try { if (localStorage.getItem('kirinuki:segMode') === 'line') S.segMode = 'line'; } catch (_) {}
 
@@ -311,41 +311,17 @@ class Grow {
   push(x) { if (this.n === this.a.length) { const b = new Float32Array(this.a.length * 2); b.set(this.a); this.a = b; } this.a[this.n++] = x; }
   get() { return this.a.subarray(0, this.n); }
 }
-function makeFFT(N) {
-  const lev = Math.log2(N), rev = new Uint32Array(N);
-  for (let i = 0; i < N; i++) { let r = 0; for (let j = 0; j < lev; j++) r = (r << 1) | ((i >> j) & 1); rev[i] = r; }
-  const cs = new Float32Array(N / 2), sn = new Float32Array(N / 2);
-  for (let i = 0; i < N / 2; i++) { cs[i] = Math.cos(2 * Math.PI * i / N); sn[i] = Math.sin(2 * Math.PI * i / N); }
-  return (re, im) => {
-    for (let i = 0; i < N; i++) { const j = rev[i]; if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
-    for (let size = 2; size <= N; size <<= 1) {
-      const half = size >> 1, st = N / size;
-      for (let i = 0; i < N; i += size) for (let j = 0, k = 0; j < half; j++, k += st) {
-        const l = i + j + half, tr = re[l] * cs[k] + im[l] * sn[k], ti = im[l] * cs[k] - re[l] * sn[k];
-        re[l] = re[i + j] - tr; im[l] = im[i + j] - ti; re[i + j] += tr; im[i + j] += ti;
-      }
-    }
-  };
-}
+// Loudness only: one RMS value per ~32 ms frame. (The spectral features that fed "熱量" and the
+// acoustic part of "話題の変化" are gone; the transcript does that job better.)
 class Extractor {
-  constructor() { this.sr = 0; this.N = 512; this.NB = 16; }
+  constructor() { this.sr = 0; this.N = 512; }
   init(sr) {
     this.sr = sr; this.pos = 0; this.dec = Math.max(1, Math.floor(sr / 16000)); this.rate = sr / this.dec;
-    const N = this.N; this.buf = new Float32Array(N); this.fill = 0; this.acc = 0; this.accN = 0;
-    this.re = new Float32Array(N); this.im = new Float32Array(N); this.fft = makeFFT(N);
-    this.win = new Float32Array(N); for (let i = 0; i < N; i++) this.win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1));
-    const fmin = 80, fmax = Math.min(7600, this.rate * 0.47), NB = this.NB;
-    this.lo = new Uint16Array(NB); this.hi = new Uint16Array(NB);
-    for (let k = 0; k < NB; k++) {
-      const f0 = fmin * Math.pow(fmax / fmin, k / NB), f1 = fmin * Math.pow(fmax / fmin, (k + 1) / NB);
-      const b0 = Math.max(1, Math.floor(f0 / this.rate * N)), b1 = Math.max(b0 + 1, Math.floor(f1 / this.rate * N));
-      this.lo[k] = b0; this.hi[k] = Math.min(N / 2, b1);
-    }
-    this.prev = new Float32Array(NB); this.hasPrev = false;
-    this.db = new Grow(); this.zcr = new Grow(); this.flux = new Grow(); this.bands = new Grow();
+    this.fill = 0; this.acc = 0; this.accN = 0; this.e = 0;
+    this.db = new Grow();
   }
   // t: presentation time of x[0] in seconds (optional). Gaps are filled with silence and overlaps
-  // dropped, so feature frame k always means time k * N / rate on the video's clock.
+  // dropped, so frame k always means time k * N / rate on the video's clock.
   push(x, sr, t) {
     if (!this.sr) this.init(sr);
     if (t != null && isFinite(t)) {
@@ -357,37 +333,24 @@ class Extractor {
   }
   feed(x) {
     this.pos += x.length / this.sr;
-    const d = this.dec, b = this.buf, N = this.N;
+    const d = this.dec, N = this.N;
     for (let i = 0; i < x.length; i++) {
       this.acc += x[i];
-      if (++this.accN === d) { b[this.fill++] = this.acc / d; this.acc = 0; this.accN = 0; if (this.fill === N) { this.frame(); this.fill = 0; } }
+      if (++this.accN === d) {
+        const v = this.acc / d; this.acc = 0; this.accN = 0;
+        this.e += v * v;
+        if (++this.fill === N) { this.db.push(10 * Math.log10(this.e / N + 1e-12)); this.e = 0; this.fill = 0; }
+      }
     }
-  }
-  frame() {
-    const N = this.N, b = this.buf, re = this.re, im = this.im;
-    let e = 0, z = 0;
-    for (let i = 0; i < N; i++) { const x = b[i]; e += x * x; if (i && ((x >= 0) !== (b[i - 1] >= 0))) z++; re[i] = x * this.win[i]; im[i] = 0; }
-    this.db.push(10 * Math.log10(e / N + 1e-12)); this.zcr.push(z / N);
-    this.fft(re, im);
-    let fl = 0;
-    for (let k = 0; k < this.NB; k++) {
-      let s = 0; for (let j = this.lo[k]; j < this.hi[k]; j++) s += re[j] * re[j] + im[j] * im[j];
-      const lv = Math.log10(s / (this.hi[k] - this.lo[k]) + 1e-12);
-      this.bands.push(lv);
-      if (this.hasPrev) fl += Math.max(0, lv - this.prev[k]);
-      this.prev[k] = lv;
-    }
-    this.hasPrev = true; this.flux.push(fl);
   }
 }
 function pctOf(arr, p) { const s = Float32Array.from(arr).filter(x => !isNaN(x)).sort(); return s.length ? s[clamp(Math.floor(p * s.length), 0, s.length - 1)] : 0; }
-function rankNorm(raw) { const n = raw.length, idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => raw[a] - raw[b]); const out = new Float32Array(n); idx.forEach((i, r) => { out[i] = n > 1 ? r / (n - 1) : 0.5; }); return out; }
-function smooth(a, r) { const n = a.length, out = new Float32Array(n); const P = new Float64Array(n + 1); for (let i = 0; i < n; i++) P[i + 1] = P[i] + a[i]; for (let i = 0; i < n; i++) { const lo = Math.max(0, i - r), hi = Math.min(n, i + r + 1); out[i] = (P[hi] - P[lo]) / (hi - lo); } return out; }
 
+// voice activity, silences and the loudness envelope
 function summarize(ex, knownDur) {
   const fd = ex.N / ex.rate, nF = ex.db.n;
   if (nF < 40) throw new Error('short');
-  const db = ex.db.get(), flux = ex.flux.get(), zcr = ex.zcr.get(), bands = ex.bands.get(), NB = ex.NB;
+  const db = ex.db.get();
   const lo = pctOf(db, 0.06), hi = pctOf(db, 0.97);
   const thr = Math.max(lo + 6, lo + (hi - lo) * 0.3);
   const voiced = new Uint8Array(nF); for (let i = 0; i < nF; i++) voiced[i] = db[i] > thr ? 1 : 0;
@@ -395,51 +358,18 @@ function summarize(ex, knownDur) {
   for (let i = 0; i < nF;) { if (!voiced[i]) { let j = i; while (j < nF && !voiced[j]) j++; if (j - i < gapF && i > 0 && j < nF) for (let k = i; k < j; k++) voiced[k] = 2; i = j; } else i++; }
   const pauses = [];
   for (let i = 0; i < nF;) { if (voiced[i] === 0) { let j = i; while (j < nF && voiced[j] === 0) j++; if ((j - i) * fd >= 0.35) pauses.push({ s: i * fd, e: j * fd }); i = j; } else i++; }
-  const onset = new Uint8Array(nF); let last = -99;
-  for (let i = 2; i < nF; i++) if (voiced[i] === 1 && db[i] - Math.min(db[i - 1], db[i - 2]) > 5 && i - last >= 4) { onset[i] = 1; last = i; }
-
   const featDur = nF * fd, duration = knownDur && isFinite(knownDur) ? knownDur : featDur;
-  const nB = Math.max(1, Math.ceil(featDur)), D = NB + 5;
-  const X = new Float32Array(nB * D), vr = new Float32Array(nB);
-  const bs = new Float64Array(NB), ba = new Float64Array(NB);
+  const nB = Math.max(1, Math.ceil(featDur)), vr = new Float32Array(nB);
   for (let b = 0; b < nB; b++) {
     const f0 = Math.floor(b / fd), f1 = Math.min(nF, Math.max(f0 + 1, Math.floor((b + 1) / fd)));
-    let nv = 0, sdb = 0, adb = 0, sfl = 0, szc = 0, on = 0; bs.fill(0); ba.fill(0);
-    for (let f = f0; f < f1; f++) {
-      sfl += flux[f]; szc += zcr[f]; on += onset[f]; adb += db[f];
-      for (let k = 0; k < NB; k++) { const x = bands[f * NB + k]; ba[k] += x; if (voiced[f]) bs[k] += x; }
-      if (voiced[f]) { nv++; sdb += db[f]; }
-    }
-    const n = Math.max(1, f1 - f0), o = b * D;
-    for (let k = 0; k < NB; k++) X[o + k] = nv ? bs[k] / nv : ba[k] / n;
-    X[o + NB] = nv ? sdb / nv : adb / n;
-    X[o + NB + 1] = nv / n; X[o + NB + 2] = sfl / n; X[o + NB + 3] = szc / n; X[o + NB + 4] = on / (n * fd);
-    vr[b] = nv / n;
+    let nv = 0; for (let f = f0; f < f1; f++) if (voiced[f]) nv++;
+    vr[b] = nv / Math.max(1, f1 - f0);
   }
-  const Z = new Float32Array(nB * D);
-  for (let k = 0; k < D; k++) {
-    let m = 0, s = 0; for (let b = 0; b < nB; b++) m += X[b * D + k]; m /= nB;
-    for (let b = 0; b < nB; b++) { const d = X[b * D + k] - m; s += d * d; } s = Math.sqrt(s / nB) || 1;
-    const w = k < NB ? 0.55 : 1;
-    for (let b = 0; b < nB; b++) Z[b * D + k] = clamp((X[b * D + k] - m) / s, -4, 4) * w;
-  }
-  const exRaw = new Float32Array(nB);
-  for (let b = 0; b < nB; b++) { const o = b * D; exRaw[b] = 0.45 * Z[o + NB] + 0.35 * Z[o + NB + 4] + 0.2 * Z[o + NB + 2] - (1 - vr[b]) * 0.8; }
-  const excite = rankNorm(smooth(exRaw, 2));
-  const P = new Float64Array((nB + 1) * D);
-  for (let b = 0; b < nB; b++) for (let k = 0; k < D; k++) P[(b + 1) * D + k] = P[b * D + k] + Z[b * D + k];
-  const nov = W => { const out = new Float32Array(nB); for (let b = 1; b < nB; b++) { const w = Math.min(W, b, nB - b); if (w < 3) continue; let s = 0; for (let k = 0; k < D; k++) { const L = (P[b * D + k] - P[(b - w) * D + k]) / w, R = (P[(b + w) * D + k] - P[b * D + k]) / w, d = L - R; s += d * d; } out[b] = Math.sqrt(s / D) * Math.sqrt(w / W); } return out; };
-  const n1 = nov(8), n2 = nov(25), p1 = pctOf(n1, 0.95) || 1, p2 = pctOf(n2, 0.95) || 1;
-  const bonus = new Float32Array(nB);
-  for (const p of pauses) { const len = p.e - p.s; if (len < 0.6) continue; const c = Math.round((p.s + p.e) / 2), val = Math.min(1, (len - 0.4) / 1.8); for (let d = -1; d <= 1; d++) { const i = c + d; if (i >= 0 && i < nB) bonus[i] = Math.max(bonus[i], d ? val * 0.6 : val); } }
-  let ch = new Float32Array(nB);
-  for (let b = 0; b < nB; b++) ch[b] = 0.75 * (0.45 * n1[b] / p1 + 0.55 * n2[b] / p2) + 0.35 * bonus[b];
-  const sm = new Float32Array(nB); for (let b = 0; b < nB; b++) sm[b] = 0.25 * (ch[b - 1] ?? ch[b]) + 0.5 * ch[b] + 0.25 * (ch[b + 1] ?? ch[b]);
-  const pc = pctOf(sm, 0.98) || 1; ch = sm.map(x => clamp(x / pc, 0, 1));
+  const span = (hi - lo) || 1;
   const nE = Math.ceil(featDur * 4), env = new Float32Array(nE), per = 0.25 / fd;
-  for (let i = 0; i < nE; i++) { let m = -200; for (let f = Math.floor(i * per); f < Math.min(nF, Math.floor((i + 1) * per)); f++) if (db[f] > m) m = db[f]; env[i] = clamp((m - lo) / ((hi - lo) || 1), 0, 1); }
-  const envFine = new Float32Array(nF); for (let f = 0; f < nF; f++) envFine[f] = clamp((db[f] - lo) / ((hi - lo) || 1), 0, 1);
-  return { duration, nB, ac: ch, change: ch, excite, voiced: vr, env, envFine, fd, vthr: (thr - lo) / ((hi - lo) || 1), pauses, textUntil: 0 };
+  for (let i = 0; i < nE; i++) { let m = -200; for (let f = Math.floor(i * per); f < Math.min(nF, Math.floor((i + 1) * per)); f++) if (db[f] > m) m = db[f]; env[i] = clamp((m - lo) / span, 0, 1); }
+  const envFine = new Float32Array(nF); for (let f = 0; f < nF; f++) envFine[f] = clamp((db[f] - lo) / span, 0, 1);
+  return { duration, nB, change: new Float32Array(nB), voiced: vr, env, envFine, fd, vthr: (thr - lo) / span, pauses, textUntil: 0 };
 }
 
 /* ---------------- transcript → topic changes ---------------- */
@@ -476,9 +406,10 @@ function localOffsets(F, L) {
     let c = 0, m = 0; for (let i = i0; i < i1; i++) { m++; if (ef[i] > thr) c++; }
     if (m && c * 2 >= m) vad[k] = 1;
   }
-  const groups = []; let g = [];
+  const groups = []; let g = [], prevI = -1;
   L.forEach((l, i) => {
-    const p = L[i - 1];
+    if (l.manual) return;                         // sections you placed yourself are never moved
+    const p = prevI >= 0 ? L[prevI] : null; prevI = i;
     const cut = p && (l.ck != null || p.ck != null ? l.ck !== p.ck : (l.s0 - p.e0 < -0.3 || l.s0 - p.e0 > 2.5));
     if (cut && g.length) { groups.push(g); g = []; }
     g.push(i);
@@ -514,6 +445,7 @@ function refineTimes() {
   const nearest = (t, test) => { let best = null, bd = 0.8; for (let i = Math.max(0, Math.floor((t - 0.8) / fd)); i <= Math.min(n - 1, Math.ceil((t + 0.8) / fd)); i++) if (test(i)) { const d = Math.abs(i * fd - t); if (d < bd) { bd = d; best = i * fd; } } return best; };
   let prevS = -1;
   L.forEach((ln, i) => {
+    if (ln.manual) { ln.s = ln.s0; ln.e = ln.e0; ln.shift = 0; return; }
     const s1 = ln.s0 + shift[i], e1 = ln.e0 + shift[i];
     const a = nearest(s1, onset), b = nearest(e1, offset);
     let s = a != null ? a - 0.08 : s1, e = b != null ? b + 0.1 : e1;
@@ -522,12 +454,13 @@ function refineTimes() {
     ln.s = s; ln.e = e; ln.shift = shift[i]; prevS = s;
   });
 }
-// Lexical-cohesion topic change (TextTiling over time) mixed with the acoustic score.
+// Topic change from the transcript alone (TextTiling over time); used only by the 「話題ごと」 sections.
 function applyTranscript() {
   const F = S.feat; if (!F) return;
+  syncManual();
   refineTimes();
   const lines = S.tr.lines, nB = F.nB;
-  if (!lines.length) { F.change = F.ac; F.textUntil = 0; F.words = null; return; }
+  if (!lines.length) { F.change = new Float32Array(nB); F.textUntil = 0; F.words = null; return; }
   const vocab = new Map(), wid = w => { let i = vocab.get(w); if (i === undefined) { i = vocab.size; vocab.set(w, i); } return i; };
   const buckets = Array.from({ length: nB }, () => []);
   const words = [];
@@ -564,7 +497,7 @@ function applyTranscript() {
   }
   const dp = pctOf(depth, 0.98) || 1;
   const ch = new Float32Array(nB);
-  for (let b = 0; b < nB; b++) ch[b] = isNaN(depth[b]) ? F.ac[b] * (b < covered ? 0.6 : 1) : clamp(0.75 * clamp(depth[b] / dp, 0, 1) + 0.25 * F.ac[b], 0, 1);
+  for (let b = 0; b < nB; b++) ch[b] = isNaN(depth[b]) ? 0 : clamp(depth[b] / dp, 0, 1);
   F.change = ch; F.textUntil = covered; F.words = words; F.idf = idf; F.win = win;
 }
 // cosine similarity of the words just before and just after time c (lower = clearer topic change)
@@ -615,12 +548,8 @@ function segmentize(F, G) {
   const segs = [];
   for (let i = 0; i < bounds.length - 1; i++) {
     const a = bounds[i].t, b = bounds[i + 1].t; if (b - a < 1) continue;
-    let ex = 0, vo = 0, c = 0;
-    for (let k = Math.floor(a); k < Math.min(F.excite.length, Math.ceil(b)); k++) { ex += F.excite[k]; vo += F.voiced[k]; c++; }
-    segs.push({ start: a, end: b, change: bounds[i].score, heatRaw: c ? ex / c : 0, talk: c ? vo / c : 0 });
+    segs.push({ start: a, end: b });
   }
-  const hr = rankNorm(Float32Array.from(segs.map(s => s.heatRaw)));
-  segs.forEach((s, i) => { s.heat = segs.length > 1 ? hr[i] : 0.5; });
   labelSegs(F, segs);
   return segs;
 }
@@ -643,34 +572,36 @@ function labelSegs(F, segs) {
     if (li && li.s < s.end) s.snip = li.text;
   });
 }
-// heat / talk for arbitrary sections
-function segStats(F, segs) {
-  for (const s of segs) {
-    let ex = 0, vo = 0, c = 0;
-    for (let k = Math.floor(s.start); k < Math.min(F.excite.length, Math.ceil(s.end)); k++) { ex += F.excite[k]; vo += F.voiced[k]; c++; }
-    s.heatRaw = c ? ex / c : 0; s.talk = c ? vo / c : 0; s.change = s.change || 0;
+// stretches of speech between silences of at least `minPause` seconds, inside [from, to)
+function speechRuns(F, from, to, minPause) {
+  const runs = []; let t = from;
+  for (const p of F.pauses) {
+    if (p.e <= from || p.e - p.s < minPause) continue;
+    if (p.s >= to) break;
+    if (p.s > t + 0.3) runs.push({ start: t, end: Math.min(to, p.s + 0.1) });
+    t = Math.max(t, p.e - 0.1);
   }
-  const hr = rankNorm(Float32Array.from(segs.map(s => s.heatRaw)));
-  segs.forEach((s, i) => { s.heat = segs.length > 1 ? hr[i] : 0.5; });
-  return segs;
+  if (to - t > 0.3) runs.push({ start: t, end: to });
+  return runs;
 }
-// one section per spoken line: transcript sentences, then pause-separated speech where not transcribed yet
+// one section per spoken line: transcript sentences (and ones you added yourself), speech the
+// transcription skipped, and pause-separated speech where nothing is transcribed yet
 function segmentByLine(F) {
-  const out = [], cov = F.textUntil || 0;
-  for (const ln of S.tr.lines) out.push({ start: ln.s, end: ln.e, label: ln.text, line: true });
-  if (cov < F.duration - 1) {
-    let t = cov; const runs = [];
-    for (const p of F.pauses) {
-      if (p.e <= cov || p.e - p.s < 0.5) continue;
-      if (p.s > t + 0.3) runs.push({ start: t, end: Math.min(F.duration, p.s + 0.1) });
-      t = Math.max(t, p.e - 0.1);
-    }
-    if (F.duration - t > 0.3) runs.push({ start: t, end: F.duration });
-    for (const r of runs) { const last = out[out.length - 1]; if (r.end - r.start < 1 && last && !last.line && r.start - last.end < 1.5) last.end = r.end; else out.push(r); }
+  const out = [], cov = F.textUntil || 0, L = S.tr.lines;
+  for (const ln of L) out.push({ start: ln.s, end: ln.e, label: ln.text, line: true, manual: !!ln.manual, id: ln.id });
+  // voice the transcription heard nothing in: worth a section so it can be checked or given words
+  if (cov > 0) for (const r of speechRuns(F, 0, cov, 0.35)) {
+    if (r.end - r.start < 0.8) continue;
+    let covered = 0; for (const ln of L) { if (ln.e <= r.start) continue; if (ln.s >= r.end) break; covered += Math.min(ln.e, r.end) - Math.max(ln.s, r.start); }
+    if (covered < (r.end - r.start) * 0.3) out.push({ ...r, missed: true });
+  }
+  if (cov < F.duration - 1) for (const r of speechRuns(F, cov, F.duration, 0.5)) {
+    const last = out[out.length - 1];
+    if (r.end - r.start < 1 && last && !last.line && !last.missed && r.start - last.end < 1.5) last.end = r.end; else out.push(r);
   }
   out.sort((a, b) => a.start - b.start);
   for (let i = 1; i < out.length; i++) if (out[i].start < out[i - 1].end) out[i - 1].end = Math.max(out[i - 1].start + 0.3, out[i].start);
-  return segStats(F, out);
+  return out;
 }
 function segIndexAt(t) {
   const n = S.segs.length; if (!n) return -1;
@@ -688,27 +619,24 @@ function resegment() {
   if (!S.feat) return;
   applyTranscript();
   const before = S.segs.length;
-  S.segs = S.segMode === 'line' ? segmentByLine(S.feat) : segmentize(S.feat, S.gap); S.curSeg = -1;
+  // 「話題ごと」 needs the transcript; until then both modes split at pauses in the speech
+  const byTopic = S.segMode !== 'line' && S.feat.textUntil > 0;
+  S.segs = byTopic ? segmentize(S.feat, S.gap) : segmentByLine(S.feat); S.curSeg = -1;
   if (S.segs.length !== before) { S.lineClosed.clear(); S.segOpen.clear(); }
   renderSegs(); renderLines(); onTime(); queueThumbs();
-  if (!S.analyzing) setStatus(`<span class="pill">${S.segs.length}区間</span><span>${S.feat.textUntil ? '話の内容と音声で区切りました' : '音声だけで区切りました。文字起こしをすると精度が上がります'}</span>`, null);
+  const missed = S.segs.filter(s => s.missed).length;
+  if (!S.analyzing) setStatus(`<span class="pill">${S.segs.length}区間</span><span>${!S.feat.textUntil ? '話の途切れで区切りました。文字起こしをすると1文ずつになります' : byTopic ? '話の内容で区切りました' : '1文ずつ区切りました'}${missed ? `・聞き取れなかった音声 ${missed}か所` : ''}</span>`, null);
 }
 
 /* ---------------- sample view ---------------- */
 function makeSample() {
   const dur = 1800, nB = dur; let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   const topics = [0, 170, 410, 640, 905, 1150, 1390, 1600];
-  const change = new Float32Array(nB), excite = new Float32Array(nB), voiced = new Float32Array(nB), env = new Float32Array(dur * 4);
-  for (let b = 0; b < nB; b++) {
-    let c = 0.08 + rnd() * 0.12; for (const t of topics) { if (!t) continue; const d = Math.abs(b - t); if (d < 14) c = Math.max(c, (0.95 - (t % 3) * 0.12) * Math.exp(-d * d / 30)); }
-    change[b] = c;
-    const hot = (b > 690 && b < 800) || (b > 1420 && b < 1500) ? 0.45 : 0;
-    excite[b] = clamp(0.25 + hot + 0.25 * Math.sin(b / 37) * Math.sin(b / 11) + rnd() * 0.15, 0, 1);
-    voiced[b] = 0.85;
-  }
-  for (let i = 0; i < env.length; i++) { const b = Math.floor(i / 4), quiet = topics.some(t => t && Math.abs(b - t) < 2); env[i] = quiet ? 0.05 : clamp(0.35 + excite[b] * 0.45 + (rnd() - 0.5) * 0.35, 0, 1); }
-  const F = { duration: dur, nB, ac: change, change, excite: rankNorm(excite), voiced, env, pauses: topics.filter(Boolean).map(t => ({ s: t - 1, e: t + 0.4 })), textUntil: 0 };
-  return { F, segs: segmentize(F, 120), clips: [{ start: 700, end: 790 }, { start: 1425, end: 1480 }] };
+  const voiced = new Float32Array(nB).fill(0.85), env = new Float32Array(dur * 4);
+  for (let i = 0; i < env.length; i++) { const b = Math.floor(i / 4), quiet = topics.some(t => t && Math.abs(b - t) < 2); env[i] = quiet ? 0.05 : clamp(0.45 + 0.2 * Math.sin(b / 37) * Math.sin(b / 11) + (rnd() - 0.5) * 0.4, 0, 1); }
+  const F = { duration: dur, nB, change: new Float32Array(nB), voiced, env, pauses: topics.filter(Boolean).map(t => ({ s: t - 1, e: t + 0.4 })), textUntil: 0 };
+  const segs = topics.map((t, i) => ({ start: t, end: topics[i + 1] || dur }));
+  return { F, segs, clips: [{ start: 700, end: 790 }, { start: 1425, end: 1480 }] };
 }
 const SAMPLE = makeSample();
 
@@ -727,38 +655,31 @@ function drawTLNow() {
   if (!F) return;
   const dur = F.duration, span = S.feat && S.view.span ? S.view.span : dur, v0 = S.feat ? S.view.start : 0;
   const X = t => (t - v0) / span * W;
-  const top = 26, waveH = 50, mid = top + waveH / 2, chTop = top + waveH + 4, chH = 28, clipY = chTop + chH + 6;
-  segs.forEach((s, i) => { const a = X(s.start), b = X(s.end); if (b < 0 || a > W) return; g.fillStyle = (S.feat && i === S.curSeg) ? COL['seg-now'] : (i % 2 ? COL['seg-a'] : COL['seg-b']); g.fillRect(a, top - 4, b - a, chTop + chH - top + 4); });
+  const top = 26, waveH = 62, mid = top + waveH / 2, laneY = top + waveH + 6, laneH = 8, clipY = laneY + laneH + 6;
+  segs.forEach((s, i) => { const a = X(s.start), b = X(s.end); if (b < 0 || a > W) return; g.fillStyle = (S.feat && i === S.curSeg) ? COL['seg-now'] : (i % 2 ? COL['seg-a'] : COL['seg-b']); g.fillRect(a, top - 4, b - a, laneY + laneH - top + 4); });
   const steps = [5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600];
   const st = steps.find(s => s / span * W >= 64) || 7200;
   g.font = '10px "IBM Plex Mono", monospace'; g.textBaseline = 'top';
   for (let t = Math.ceil(v0 / st) * st; t <= v0 + span; t += st) { const x = X(t); g.fillStyle = COL.line; g.fillRect(Math.round(x), 18, 1, 5); g.fillStyle = COL.dim; if (x > 4 && x < W - 30) g.fillText(fmt(t), x + 3, 16); }
-  // transcribed range
-  if (S.feat && F.textUntil > 0) { g.fillStyle = COL.tape; g.globalAlpha = 0.5; g.fillRect(Math.max(0, X(0)), 0, Math.max(0, X(Math.min(F.textUntil, dur)) - Math.max(0, X(0))), 2); g.globalAlpha = 1; }
-  const env = F.env, ex = F.excite;
+  // loudness
+  const env = F.env; g.fillStyle = COL.wave;
   for (let px = 0; px < W; px++) {
     const t0 = v0 + px / W * span, t1 = v0 + (px + 1) / W * span;
     if (t1 < 0 || t0 > dur) continue;
     const i0 = Math.max(0, Math.floor(t0 * 4)), i1 = Math.min(env.length, Math.max(i0 + 1, Math.ceil(t1 * 4)));
     let m = 0; for (let i = i0; i < i1; i++) if (env[i] > m) m = env[i];
-    const e = ex[clamp(Math.floor((t0 + t1) / 2), 0, ex.length - 1)] || 0;
     const h = Math.max(0.5, m * waveH / 2);
-    g.fillStyle = e > 0.8 ? COL.heat : e > 0.6 ? COL['heat-dim'] : COL.wave;
     g.fillRect(px, mid - h, 1, h * 2);
   }
-  const ch = F.change;
-  g.beginPath(); g.moveTo(0, chTop + chH);
-  for (let px = 0; px <= W; px += 1) {
-    const t0 = v0 + px / W * span, t1 = v0 + (px + 1) / W * span;
-    const i0 = clamp(Math.floor(t0), 0, ch.length - 1), i1 = clamp(Math.ceil(t1), i0 + 1, ch.length);
-    let m = 0; for (let i = i0; i < i1; i++) if (ch[i] > m) m = ch[i];
-    g.lineTo(px, chTop + chH - m * chH);
+  // what is covered by text: transcribed (blue), added by you (yellow), speech nobody transcribed (orange)
+  if (S.feat) {
+    g.fillStyle = COL.line; g.fillRect(0, laneY, W, laneH);
+    for (const ln of S.tr.lines) { const a = X(ln.s), b = X(ln.e); if (b < 0 || a > W) continue; g.fillStyle = ln.manual ? COL.tape : COL.cut; g.fillRect(a, laneY, Math.max(1, b - a - 1), laneH); }
+    g.fillStyle = COL.heat;
+    for (const s of segs) if (s.missed) { const a = X(s.start), b = X(s.end); if (b < 0 || a > W) continue; g.fillRect(a, laneY, Math.max(2, b - a), laneH); }
   }
-  g.lineTo(W, chTop + chH); g.closePath();
-  g.globalAlpha = 0.28; g.fillStyle = COL.cut; g.fill(); g.globalAlpha = 1;
-  g.strokeStyle = COL.cut; g.lineWidth = 1; g.stroke();
   g.fillStyle = COL.cut;
-  segs.forEach((s, i) => { if (!i) return; const x = X(s.start); if (x < -2 || x > W + 2) return; g.globalAlpha = 0.85; g.fillRect(Math.round(x), top - 4, 1.5, chTop + chH - top + 4); g.beginPath(); g.moveTo(x - 4, top - 6); g.lineTo(x + 4, top - 6); g.lineTo(x, top - 1); g.fill(); g.globalAlpha = 1; });
+  segs.forEach((s, i) => { if (!i) return; const x = X(s.start); if (x < -2 || x > W + 2) return; g.globalAlpha = 0.6; g.fillRect(Math.round(x), top - 4, 1, waveH + 4); g.globalAlpha = 1; });
   g.fillStyle = COL.tape;
   for (const c of clips) { const a = X(c.start), b = X(c.end); if (b < 0 || a > W) continue; g.fillRect(a, clipY, Math.max(2, b - a), 10); }
   if (S.feat && S.pendingIn != null) { const x = X(S.pendingIn); g.fillRect(Math.round(x), top - 4, 2, clipY + 10 - top + 4); }
@@ -1203,20 +1124,20 @@ function renderSegs() {
     const textBtn = mine.length ? `<button class="segtext-btn" type="button" data-act="text" aria-expanded="${open}">${open ? '▴ 文字を閉じる' : '▾ 文字を見る'}（${mine.length}文）</button>` : '';
     const textBox = open ? `<div class="segtext">${mine.map(k => { const l = S.tr.lines[k]; return `<p data-t="${l.s}"><span class="tc">${fmt(l.s)}</span><span>${esc(l.text)}</span></p>`; }).join('')}<div class="segtext-acts"><button type="button" data-act="copy">この区間の文章をコピー</button></div></div>` : '';
     const badges = [];
-    if (s.heat >= 0.8 && S.segs.length >= 3) badges.push('<span class="badge heat">盛り上がり</span>');
-    if (i > 0 && s.change >= 0.75) badges.push('<span class="badge cut">話題が大きく変化</span>');
-    if (s.talk < 0.35) badges.push('<span class="badge">静か</span>');
+    if (s.manual) badges.push('<span class="badge mine">自分で追加</span>');
+    if (s.missed) badges.push('<span class="badge miss">聞き取れなかった音声</span>');
+    const editBtn = s.manual ? '<button class="segtext-btn" type="button" data-act="edit">✎ 範囲・文字を編集</button>'
+      : s.missed ? '<button class="segtext-btn" type="button" data-act="fill">＋ 文字を入れて区間にする</button>' : '';
     const th = S.thumbs.get(s.thumbKey);
     const on = !!clipFor(s);
     li.innerHTML = `
       <button class="thumb" type="button" data-act="seek" aria-label="${fmt(s.start)}へ移動">${th ? `<img alt="" src="${th}">` : '<img alt="">'}<span class="dur tc">${fmt(s.end - s.start)}</span></button>
       <div class="meta">
         <div class="when tc">${fmt(s.start)} → ${fmt(s.end)}</div>
-        ${s.label ? `<div class="label">${esc(s.label)}</div>` : ''}
+        ${s.label ? `<div class="label">${esc(s.label)}</div>` : s.manual ? '<div class="label dim">（文字なし）</div>' : ''}
         ${s.snip ? `<div class="snip">${esc(s.snip)}</div>` : ''}
         ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
-        <div class="meters"><span>熱量</span><span class="meter heat" style="--v:${s.heat.toFixed(2)}"><i></i></span><span>変化</span><span class="meter cut" style="--v:${(i ? s.change : 0).toFixed(2)}"><i></i></span></div>
-        ${textBtn}
+        ${textBtn}${editBtn}
       </div>
       <div class="acts">
         <button class="ibtn" type="button" data-act="play" aria-label="この区間を再生">${ICON.play}</button>
@@ -1228,6 +1149,55 @@ function renderSegs() {
   ul.appendChild(frag);
   for (const li of ul.children) thumbIO.observe(li);
 }
+/* ---------------- sections you add yourself (e.g. speech the transcription missed) ---------------- */
+const SE = { cur: null };
+// default end: where the speech after t stops (next silence), else 3 s later
+function defaultEnd(t) {
+  if (S.feat) for (const p of S.feat.pauses) if (p.s > t + 0.8 && p.s < t + 10) return Math.min(dur(), p.s + 0.15);
+  return Math.min(dur(), t + 3);
+}
+function openSecEdit(m) {
+  if (!S.file) return;
+  const t = curT();
+  SE.cur = m ? { id: m.id, s: m.s, e: m.e, text: m.text || '' } : { s: t, e: defaultEnd(t), text: '' };
+  setTab('segs'); renderSecEdit(); $('#secEdit').hidden = false;
+  $('#secEdit').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  seek(SE.cur.s);
+}
+function closeSecEdit() { SE.cur = null; $('#secEdit').hidden = true; }
+function renderSecEdit() {
+  const c = SE.cur; if (!c) return;
+  $('#seTitle').textContent = c.id ? '区間を編集' : '区間を追加';
+  $('#seS').textContent = fmtP(c.s); $('#seE').textContent = fmtP(c.e); $('#seLen').textContent = (c.e - c.s).toFixed(1) + '秒';
+  $('#seText').value = c.text; $('#seDel').hidden = !c.id; $('#seSave').textContent = c.id ? '保存' : '区間を追加';
+}
+$('#secEdit').addEventListener('click', e => {
+  const b = e.target.closest('[data-se]'); if (!b || !SE.cur) return;
+  const c = SE.cur, a = b.dataset.se, D = dur(), now = curT();
+  c.text = $('#seText').value;
+  const setS = t => { c.s = clamp(t, 0, c.e - 0.3); seek(c.s); }, setE = t => { c.e = clamp(t, c.s + 0.3, D); seek(c.e); };
+  switch (a) {
+    case 's-01': setS(c.s - 0.1); break;
+    case 's+01': setS(c.s + 0.1); break;
+    case 's-now': if (now >= c.e - 0.3) { toast('開始は終了より前の位置にしてください'); return; } setS(now); break;
+    case 'e-01': setE(c.e - 0.1); break;
+    case 'e+01': setE(c.e + 0.1); break;
+    case 'e-now': if (now <= c.s + 0.3) { toast('終了は開始より後ろの位置にしてください'); return; } setE(now); break;
+    case 'play': stopSkim(); S.stopAt = c.e; v.currentTime = c.s; v.play().catch(() => {}); return;
+    case 'cancel': closeSecEdit(); return;
+    case 'del': S.manual = S.manual.filter(x => x.id !== c.id); closeSecEdit(); saveProject(); resegment(); toast('区間を削除しました'); return;
+    case 'save': {
+      const rec = { id: c.id || 'm' + Date.now().toString(36), s: Math.round(c.s * 100) / 100, e: Math.round(c.e * 100) / 100, text: c.text.trim() };
+      const isNew = !c.id;
+      S.manual = S.manual.filter(x => x.id !== rec.id).concat(rec); closeSecEdit(); saveProject(); resegment();
+      toast((isNew ? '区間を追加しました' : '区間を保存しました') + (S.segMode !== 'line' ? '（「セリフごと」で1つの区間として表示されます）' : ''));
+      return;
+    }
+  }
+  renderSecEdit();
+});
+$('#b-addsec').onclick = () => openSecEdit(null);
+
 $('#segMode').addEventListener('click', e => {
   const b = e.target.closest('button[data-mode]'); if (!b || b.dataset.mode === S.segMode) return;
   S.segMode = b.dataset.mode; try { localStorage.setItem('kirinuki:segMode', S.segMode); } catch (_) {}
@@ -1240,6 +1210,8 @@ $('#segList').addEventListener('click', e => {
   const i = +btn.closest('li').dataset.i, s = S.segs[i]; if (!s) return;
   const act = btn.dataset.act;
   if (act === 'text') { if (S.segOpen.has(i)) S.segOpen.delete(i); else S.segOpen.add(i); renderSegs(); return; }
+  if (act === 'edit') { const m = S.manual.find(x => x.id === s.id); if (m) openSecEdit(m); return; }
+  if (act === 'fill') { openSecEdit({ s: s.start, e: s.end, text: '' }); return; }
   if (act === 'copy') {
     const text = (linesBySeg()[i] || []).map(k => S.tr.lines[k].text).join('\n');
     const done = () => toast('区間' + (i + 1) + 'の文章をコピーしました');
@@ -1284,7 +1256,7 @@ function renderLines() {
       const ln = L[i];
       const inClip = S.clips.some(c => ln.s < c.end - 0.2 && ln.e > c.start + 0.2), picked = S.pick && S.pick.a === i;
       const li = document.createElement('li'); li.className = 'line' + (i === S.curLine ? ' now' : '') + (inClip ? ' inclip' : '') + (picked ? ' pick' : ''); li.dataset.i = i;
-      const txt = q ? esc(ln.text).split(esc(q)).join(`<mark>${esc(q)}</mark>`) : esc(ln.text);
+      const txt = q ? esc(ln.text).split(esc(q)).join(`<mark>${esc(q)}</mark>`) : ln.text ? esc(ln.text) : '<span class="dimtext">（文字なし・自分で追加した区間）</span>';
       li.innerHTML = `<span class="tc">${fmt(ln.s)}</span><span>${txt}</span>`;
       frag.appendChild(li);
     }
@@ -1357,7 +1329,7 @@ let qT; $('#q').addEventListener('input', e => { clearTimeout(qT); qT = setTimeo
 
 /* ---------------- clips ---------------- */
 function storeKey() { return S.file ? 'kirinuki:v1:' + fileKey() : null; }
-function saveProject() { const k = storeKey(); if (!k) return; try { localStorage.setItem(k, JSON.stringify({ clips: S.clips.map(({ start, end }) => ({ start, end })), gap: S.gapAuto ? null : S.gap })); } catch (_) {} }
+function saveProject() { const k = storeKey(); if (!k) return; try { localStorage.setItem(k, JSON.stringify({ clips: S.clips.map(({ start, end }) => ({ start, end })), manual: S.manual, gap: S.gapAuto ? null : S.gap })); } catch (_) {} }
 function loadProject() { const k = storeKey(); try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) { return null; } }
 function addClip(a, b) {
   const c = { id: S.nextId++, start: a, end: b };
@@ -1467,10 +1439,11 @@ function setStatus(html, prog) {
 async function loadFile(file) {
   stopSkim(); S.aToken++; S.tToken++; ASR.stopReq = true;
   if (S.url) URL.revokeObjectURL(S.url);
-  Object.assign(S, { file, url: URL.createObjectURL(file), feat: null, audio: null, segs: [], curSeg: -1, curLine: -1, pendingIn: null, stopAt: null, thumbs: new Map(), duration: 0, tr: { model: '', lines: [], doneUntil: 0 }, editId: null, shown: null, pick: null, lineClosed: new Set(), segOpen: new Set() });
+  Object.assign(S, { file, url: URL.createObjectURL(file), feat: null, audio: null, segs: [], curSeg: -1, curLine: -1, pendingIn: null, stopAt: null, thumbs: new Map(), duration: 0, tr: { model: '', lines: [], doneUntil: 0 }, editId: null, shown: null, pick: null, lineClosed: new Set(), segOpen: new Set(), manual: [] });
   FS.cache = new Map(); FS.lockV0 = null; SK.pending = null;
   const saved = loadProject();
   S.clips = (saved?.clips || []).map(c => ({ id: S.nextId++, start: c.start, end: c.end }));
+  S.manual = Array.isArray(saved?.manual) ? saved.manual : [];
   S.gapAuto = !(saved && saved.gap); if (!S.gapAuto) S.gap = saved.gap;
   $('#ph').hidden = true;
   v.src = S.url; thumbV.src = S.url;
@@ -1545,6 +1518,14 @@ function asrWorker() {
   }
   return ASR.worker;
 }
+// sections you added yourself live in the project (so re-transcribing never loses them) and are
+// merged into the transcript as sentences, so they also become captions, text-tab lines and search hits
+function syncManual() {
+  const L = S.tr.lines.filter(l => !l.manual);
+  for (const m of S.manual) L.push({ s: m.s, e: m.e, s0: m.s, e0: m.e, text: m.text || '', manual: true, id: m.id });
+  L.sort((a, b) => a.s - b.s);
+  S.tr.lines = L;
+}
 // transcripts saved before v2 assumed the audio started at 0:00; move them to the track's real start
 function migrateTr(tr) {
   if (!tr || tr.v2) return tr;
@@ -1618,6 +1599,7 @@ function addLines(r, s, e) {
     a = clamp(a, s, e); b = clamp(b, a + 0.3, e + 0.5);
     L.push({ s: a, e: b, text, ck: Math.round(s * 100) / 100 });   // ck: which Whisper window it came from
   }
+  L.sort((x, y) => x.s - y.s);   // keep time order (sections you added sit between)
 }
 async function startAsr() {
   if (!S.feat || ASR.running) return;
@@ -1799,5 +1781,5 @@ $('#exShare').onclick = async () => { if (!lastFile) return; try { await navigat
 
 /* ---------------- boot ---------------- */
 renderSegs(); renderLines(); renderClips(); refreshPlayhead();
-window.__kirinuki = { loadFile, S, ASR, FS, probeMp4, segmentize, applyTranscript, pcm16k, tokens, renderSegs, segStats };
+window.__kirinuki = { loadFile, S, ASR, FS, probeMp4, segmentize, applyTranscript, pcm16k, tokens, renderSegs, segmentByLine, openSecEdit };
 })();
